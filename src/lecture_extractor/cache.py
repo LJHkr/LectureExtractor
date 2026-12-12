@@ -47,7 +47,13 @@ def read_json(path: Path) -> Any:
 class StageCache:
     """Manages per-video intermediate files and stage completion checkpoints."""
 
-    def __init__(self, output_dir: Path, source_video: Path, resume: bool = True) -> None:
+    def __init__(
+        self,
+        output_dir: Path,
+        source_video: Path,
+        resume: bool = True,
+        reset: bool = False,
+    ) -> None:
         self.output_dir = output_dir
         self.cache_dir = output_dir / ".cache"
         self.candidates_dir = self.cache_dir / "candidates"
@@ -60,7 +66,7 @@ class StageCache:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.candidates_dir.mkdir(parents=True, exist_ok=True)
 
-        self.state = self._load_or_init_state()
+        self.state = self._load_or_init_state(reset=reset)
 
     @contextmanager
     def _state_lock(self) -> Iterator[None]:
@@ -83,10 +89,10 @@ class StageCache:
             "mtime_ns": stat.st_mtime_ns,
         }
 
-    def _load_or_init_state(self) -> dict[str, Any]:
+    def _load_or_init_state(self, reset: bool = False) -> dict[str, Any]:
         fp = self._video_fingerprint()
         with self._state_lock():
-            if self.resume and self.state_path.exists():
+            if not reset and self.state_path.exists():
                 try:
                     loaded = read_json(self.state_path)
                     if loaded.get("video") == fp:
@@ -120,7 +126,7 @@ class StageCache:
 
     def mark_stage_done(self, stage: str, elapsed_sec: float) -> None:
         with self._state_lock():
-            if self.resume and self.state_path.exists():
+            if self.state_path.exists():
                 try:
                     loaded = read_json(self.state_path)
                     if loaded.get("video") == self.state.get("video"):

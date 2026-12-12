@@ -21,6 +21,8 @@ class AudioConfig:
     task: str = "transcribe"
     word_timestamps: bool = True
     condition_on_previous_text: bool = True
+    hallucination_silence_threshold: float | None = 1.5
+    collapse_repetitions: bool = True
 
 
 @dataclass
@@ -32,6 +34,8 @@ class VideoConfig:
     auto_suppress_pip: bool = True
     pip_corner_max_fraction: float = 0.24
     pip_activity_ratio_threshold: float = 0.65
+    clock_corner_width_fraction: float = 0.16
+    clock_corner_height_fraction: float = 0.09
 
 
 @dataclass
@@ -64,6 +68,11 @@ class DedupConfig:
     local_max_block_diff_ratio: float = 0.025
     local_min_component_area_px: int = 200
     same_slide_ssim: float = 0.86
+    filter_blank_frames: bool = True
+    min_slide_detail_score: float = 0.0015
+    blank_max_detail_score: float = 0.006
+    blank_max_gray_std: float = 12.0
+    dedup_non_adjacent: bool = True
 
 
 @dataclass
@@ -118,6 +127,12 @@ class ExtractorConfig:
             raise ValueError("ocr.backend must be auto|vision|tesseract|none")
         if self.runtime.max_workers < 0:
             raise ValueError("runtime.max_workers must be >= 0")
+        if self.dedup.min_slide_detail_score < 0 or self.dedup.blank_max_detail_score < 0:
+            raise ValueError("dedup blank detail thresholds must be >= 0")
+        if not (0.0 < self.video.clock_corner_width_fraction <= 0.5) or not (
+            0.0 < self.video.clock_corner_height_fraction <= 0.5
+        ):
+            raise ValueError("video clock corner fractions must be in (0, 0.5]")
         if self.video.crop_region is not None:
             _validate_region_spec(self.video.crop_region, "video.crop_region")
         for idx, reg in enumerate(self.video.exclude_regions):

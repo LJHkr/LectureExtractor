@@ -83,18 +83,22 @@ def extract_frame_features(
     valid_mask: np.ndarray | None,
     analysis_max_width: int,
     det_cfg: DetectionConfig,
+    precomputed_gray: np.ndarray | None = None,
 ) -> FrameFeatures:
     orig_h, orig_w = frame_bgr.shape[:2]
-    if orig_w > analysis_max_width:
-        scale = analysis_max_width / float(orig_w)
-        new_w = analysis_max_width
-        new_h = max(1, int(round(orig_h * scale)))
-        resized = cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    if precomputed_gray is not None:
+        gray = precomputed_gray
+        new_h, new_w = gray.shape[:2]
     else:
-        resized = frame_bgr
-        new_w, new_h = orig_w, orig_h
-
-    gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+        if orig_w > analysis_max_width:
+            scale = analysis_max_width / float(orig_w)
+            new_w = analysis_max_width
+            new_h = max(1, int(round(orig_h * scale)))
+            resized = cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        else:
+            resized = frame_bgr
+            new_w, new_h = orig_w, orig_h
+        gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
     if valid_mask is None:
         mask = np.ones((new_h, new_w), dtype=bool)
     else:

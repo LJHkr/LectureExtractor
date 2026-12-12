@@ -15,6 +15,7 @@ from .vision_metrics import (
     FrameFeatures,
     build_valid_mask,
     compare_frames,
+    compute_fast_ssim,
     extract_frame_features,
 )
 
@@ -66,13 +67,23 @@ def _save_lossless_frame(bgr: np.ndarray, out_path: Path, image_format: str = "p
 
 
 class _CornerPipDetector:
-    """Conservatively detects continuously flickering corner webcam boxes."""
+    """Conservatively detects flickering corner webcam boxes and small ticking corner clocks."""
 
-    def __init__(self, height: int, width: int, corner_frac: float, activity_thr: float) -> None:
+    def __init__(
+        self,
+        height: int,
+        width: int,
+        corner_frac: float,
+        activity_thr: float,
+        clock_w_frac: float = 0.16,
+        clock_h_frac: float = 0.09,
+    ) -> None:
         self.h = height
         self.w = width
         self.cw = max(1, int(round(width * corner_frac)))
         self.ch = max(1, int(round(height * corner_frac)))
+        self.clock_w = max(1, int(round(width * clock_w_frac)))
+        self.clock_h = max(1, int(round(height * clock_h_frac)))
         self.activity_thr = activity_thr
         self.corners = {
             "tl": (0, 0, self.cw, self.ch),
@@ -80,48 +91,91 @@ class _CornerPipDetector:
             "bl": (0, height - self.ch, self.cw, height),
             "br": (width - self.cw, height - self.ch, width, height),
         }
+        self.clock_corners = {
+            "tl": (0, 0, self.clock_w, self.clock_h),
+            "tr": (width - self.clock_w, 0, width, self.clock_h),
+            "bl": (0, height - self.clock_h, self.clock_w, height),
+            "br": (width - self.clock_w, height - self.clock_h, width, height),
+        }
         self.corner_active_hits = {k: 0 for k in self.corners}
         self.quiet_outside_samples = 0
+        self.clock_active_hits = {k: 0 for k in self.clock_corners}
+        self.clock_quiet_samples = 0
+        self.pip_locked_mask: np.ndarray | None = None
+        self.clock_locked_mask: np.ndarray | None = None
         self.locked_mask: np.ndarray | None = None
 
     def update(self, prev_gray: np.ndarray, curr_gray: np.ndarray, pixel_thr: int) -> np.ndarray | None:
-        if self.locked_mask is not None:
+        if self.pip_locked_mask is not None and self.clock_locked_mask is not None:
             return self.locked_mask
 
         diff = cv2.absdiff(prev_gray, curr_gray) >= pixel_thr
+        if self.locked_mask is not None:
+            diff = diff & self.locked_mask
         total_changed = int(np.count_nonzero(diff))
         if total_changed == 0:
-            return None
+            return self.locked_mask
 
-        best_corner = None
-        best_corner_cnt = 0
-        for name, (x0, y0, x1, y1) in self.corners.items():
-            cnt = int(np.count_nonzero(diff[y0:y1, x0:x1]))
-            if cnt > best_corner_cnt:
-                best_corner_cnt = cnt
-                best_corner = name
+        # Tier 1: Large PiP webcam corner box
+        if self.pip_locked_mask is None:
+            best_corner = None
+            best_corner_cnt = 0
+            for name, (x0, y0, x1, y1) in self.corners.items():
+                cnt = int(np.count_nonzero(diff[y0:y1, x0:x1]))
+                if cnt > best_corner_cnt:
+                    best_corner_cnt = cnt
+                    best_corner = name
 
-        if best_corner is None:
-            return None
+            if best_corner is not None:
+                outside_changed = total_changed - best_corner_cnt
+                outside_ratio = outside_changed / max(1, self.h * self.w - self.cw * self.ch)
+                corner_ratio = best_corner_cnt / max(1, self.cw * self.ch)
+                if corner_ratio >= 0.015 and outside_ratio < 0.002:
+                    self.quiet_outside_samples += 1
+                    self.corner_active_hits[best_corner] += 1
 
-        outside_changed = total_changed - best_corner_cnt
-        outside_ratio = outside_changed / max(1, self.h * self.w - self.cw * self.ch)
-        corner_ratio = best_corner_cnt / max(1, self.cw * self.ch)
+                if self.quiet_outside_samples >= 20:
+                    for name, hits in self.corner_active_hits.items():
+                        if hits / self.quiet_outside_samples >= self.activity_thr:
+                            x0, y0, x1, y1 = self.corners[name]
+                            mask = np.ones((self.h, self.w), dtype=bool)
+                            mask[y0:y1, x0:x1] = False
+                            self.pip_locked_mask = mask
+                            self.locked_mask = (
+                                mask if self.clock_locked_mask is None else (self.clock_locked_mask & mask)
+                            )
+                            break
 
-        # Corner moves noticeably while rest of slide is essentially static
-        if corner_ratio >= 0.015 and outside_ratio < 0.002:
-            self.quiet_outside_samples += 1
-            self.corner_active_hits[best_corner] += 1
+        # Tier 2: Small ticking clock / timestamp overlay at extreme corner
+        if self.clock_locked_mask is None:
+            best_clk = None
+            best_clk_cnt = 0
+            for name, (x0, y0, x1, y1) in self.clock_corners.items():
+                cnt = int(np.count_nonzero(diff[y0:y1, x0:x1]))
+                if cnt > best_clk_cnt:
+                    best_clk_cnt = cnt
+                    best_clk = name
 
-        if self.quiet_outside_samples >= 20:
-            for name, hits in self.corner_active_hits.items():
-                if hits / self.quiet_outside_samples >= self.activity_thr:
-                    x0, y0, x1, y1 = self.corners[name]
-                    mask = np.ones((self.h, self.w), dtype=bool)
-                    mask[y0:y1, x0:x1] = False
-                    self.locked_mask = mask
-                    return self.locked_mask
-        return None
+            if best_clk is not None:
+                outside_clk = total_changed - best_clk_cnt
+                outside_clk_ratio = outside_clk / max(1, self.h * self.w - self.clock_w * self.clock_h)
+                if best_clk_cnt >= 12 and outside_clk_ratio < 0.0008:
+                    self.clock_quiet_samples += 1
+                    self.clock_active_hits[best_clk] += 1
+
+                if self.clock_quiet_samples >= 15:
+                    for name, hits in self.clock_active_hits.items():
+                        if hits / self.clock_quiet_samples >= self.activity_thr:
+                            x0, y0, x1, y1 = self.clock_corners[name]
+                            mask = np.ones((self.h, self.w), dtype=bool)
+                            mask[y0:y1, x0:x1] = False
+                            self.clock_locked_mask = mask
+                            self.locked_mask = (
+                                mask if self.pip_locked_mask is None else (self.pip_locked_mask & mask)
+                            )
+                            break
+
+        return self.locked_mask
 
 
 def analyze_video_stream(
@@ -299,9 +353,62 @@ def analyze_video_stream(
                         aw,
                         corner_frac=vid_cfg.pip_corner_max_fraction,
                         activity_thr=vid_cfg.pip_activity_ratio_threshold,
+                        clock_w_frac=vid_cfg.clock_corner_width_fraction,
+                        clock_h_frac=vid_cfg.clock_corner_height_fraction,
                     )
 
+            # Downscale & grayscale once per sampled frame before full feature extraction
+            bh, bw = bgr.shape[:2]
+            if bw > vid_cfg.analysis_max_width:
+                scale = vid_cfg.analysis_max_width / float(bw)
+                nw = vid_cfg.analysis_max_width
+                nh = max(1, int(round(bh * scale)))
+                gray_small = cv2.cvtColor(cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+            else:
+                gray_small = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
             active_mask = base_valid_mask
+            prev_pip_mask = pip_detector.locked_mask if pip_detector is not None else None
+            if pip_detector is not None and prev_feat is not None:
+                pip_mask = pip_detector.update(prev_feat.gray, gray_small, det_cfg.pixel_diff_threshold)
+                if pip_mask is not None:
+                    active_mask = base_valid_mask & pip_mask
+            mask_just_changed = (
+                pip_detector is not None and pip_detector.locked_mask is not prev_pip_mask
+            )
+            if mask_just_changed and prev_feat is not None and prev_bgr is not None:
+                prev_feat = extract_frame_features(
+                    prev_bgr,
+                    frame_index=prev_feat.frame_index,
+                    timestamp=prev_feat.timestamp,
+                    valid_mask=active_mask,
+                    analysis_max_width=vid_cfg.analysis_max_width,
+                    det_cfg=det_cfg,
+                    precomputed_gray=prev_feat.gray,
+                )
+                if episode_peak is not None:
+                    ep_feat = extract_frame_features(
+                        episode_peak.bgr,
+                        frame_index=episode_peak.feat.frame_index,
+                        timestamp=episode_peak.feat.timestamp,
+                        valid_mask=active_mask,
+                        analysis_max_width=vid_cfg.analysis_max_width,
+                        det_cfg=det_cfg,
+                        precomputed_gray=episode_peak.feat.gray,
+                    )
+                    episode_peak = _FrameHolder(feat=ep_feat, bgr=episode_peak.bgr, start_time=episode_peak.start_time)
+
+            # Fast skip static frames BEFORE computing detail_mask / pHash / connected components
+            if prev_feat is not None and pending_mode is None and not mask_just_changed:
+                raw_diff = (cv2.absdiff(prev_feat.gray, gray_small) >= det_cfg.pixel_diff_threshold) & active_mask
+                if int(np.count_nonzero(raw_diff)) < det_cfg.min_note_area_px:
+                    if compute_fast_ssim(prev_feat.gray, gray_small, active_mask) >= 0.998:
+                        prev_bgr = bgr
+                        if progress_callback and metadata.duration > 0:
+                            progress_callback(ts, metadata.duration)
+                        frame_idx += 1
+                        continue
+
             curr_feat = extract_frame_features(
                 bgr,
                 frame_index=frame_idx,
@@ -309,20 +416,8 @@ def analyze_video_stream(
                 valid_mask=active_mask,
                 analysis_max_width=vid_cfg.analysis_max_width,
                 det_cfg=det_cfg,
+                precomputed_gray=gray_small,
             )
-
-            if pip_detector is not None and prev_feat is not None:
-                pip_mask = pip_detector.update(prev_feat.gray, curr_feat.gray, det_cfg.pixel_diff_threshold)
-                if pip_mask is not None:
-                    active_mask = base_valid_mask & pip_mask
-                    curr_feat = extract_frame_features(
-                        bgr,
-                        frame_index=frame_idx,
-                        timestamp=ts,
-                        valid_mask=active_mask,
-                        analysis_max_width=vid_cfg.analysis_max_width,
-                        det_cfg=det_cfg,
-                    )
 
             if episode_peak is None or prev_feat is None:
                 holder = _FrameHolder(feat=curr_feat, bgr=bgr.copy(), start_time=ts)
@@ -357,7 +452,7 @@ def analyze_video_stream(
             )
             quiet_count = quiet_count + 1 if is_quiet else 0
 
-            # Fast skip when frame is completely static relative to prev and nothing is pending
+            # Fast skip when frame has no valid non-cursor change and nothing is pending
             if (
                 pending_mode is None
                 and step_diff.valid_changed_area == 0

@@ -90,6 +90,15 @@ def _is_true_duplicate(
     return is_dup, diff.ssim, diff.phash_dist
 
 
+def _is_blank_or_placeholder(feat: FrameFeatures, cfg: ExtractorConfig) -> bool:
+    """Detect pure black/white transition frames, blank blur flashes, or uniform placeholder screens."""
+    if feat.detail_score < cfg.dedup.min_slide_detail_score:
+        return True
+    if feat.detail_score < cfg.dedup.blank_max_detail_score and float(np.std(feat.gray)) < cfg.dedup.blank_max_gray_std:
+        return True
+    return False
+
+
 def _suppress_transient_overlays(
     candidates: list[CandidateFrame],
     cfg: ExtractorConfig,
@@ -240,10 +249,52 @@ def deduplicate_and_select_slides(
                 merged_erases.append(cand)
         grouped_candidates = merged_erases
 
-    # Step 2: Adjacent deduplication using SSIM + pHash + Local Image Differencing
+    # Step 2: Blank filtering + adjacent & optional non-adjacent deduplication
     kept_candidates: list[CandidateFrame] = []
+    kept_features: list[tuple[FrameFeatures, np.ndarray]] = []
+    skipped_blanks: list[CandidateFrame] = []
     prev_feat: FrameFeatures | None = None
     prev_mask: np.ndarray | None = None
+
+    def _process_loaded(cand: CandidateFrame, curr_feat: FrameFeatures, curr_mask: np.ndarray) -> None:
+        nonlocal duplicates_removed, prev_feat, prev_mask
+        if cfg.dedup.filter_blank_frames and _is_blank_or_placeholder(curr_feat, cfg):
+            skipped_blanks.append(cand)
+            if kept_candidates:
+                kept_candidates[-1].end_time = max(kept_candidates[-1].end_time, cand.end_time)
+            duplicates_removed += 1
+            return
+
+        if prev_feat is None or prev_mask is None:
+            if skipped_blanks:
+                cand.start_time = min(cand.start_time, skipped_blanks[0].start_time)
+            kept_candidates.append(cand)
+            kept_features.append((curr_feat, curr_mask))
+            prev_feat = curr_feat
+            prev_mask = curr_mask
+            return
+
+        is_dup, ssim_val, phash_dist = _is_true_duplicate(prev_feat, curr_feat, curr_mask, cfg)
+        if is_dup and cand.detection_type not in {"before_erase", "post_erase"}:
+            kept_candidates[-1].end_time = max(kept_candidates[-1].end_time, cand.end_time)
+            duplicates_removed += 1
+            return
+
+        if cfg.dedup.dedup_non_adjacent and cand.detection_type not in {"before_erase", "post_erase"}:
+            for k_feat, _ in kept_features[:-1]:
+                if int(k_feat.phash - curr_feat.phash) <= cfg.dedup.phash_threshold:
+                    k_dup, _, _ = _is_true_duplicate(k_feat, curr_feat, curr_mask, cfg)
+                    if k_dup:
+                        kept_candidates[-1].end_time = max(kept_candidates[-1].end_time, cand.end_time)
+                        duplicates_removed += 1
+                        return
+
+        cand.ssim_to_prev = ssim_val
+        cand.phash_dist_to_prev = phash_dist
+        kept_candidates.append(cand)
+        kept_features.append((curr_feat, curr_mask))
+        prev_feat = curr_feat
+        prev_mask = curr_mask
 
     load_workers = min(4, os.cpu_count() or 2, max(1, len(grouped_candidates)))
     if load_workers > 1 and len(grouped_candidates) > 1:
@@ -252,44 +303,19 @@ def deduplicate_and_select_slides(
                 chunk = grouped_candidates[chunk_start : chunk_start + 16]
                 loaded = list(load_pool.map(lambda c: _load_candidate_features(c, cfg), chunk))
                 for cand, (curr_feat, curr_mask) in zip(chunk, loaded):
-                    if prev_feat is None or prev_mask is None:
-                        kept_candidates.append(cand)
-                        prev_feat = curr_feat
-                        prev_mask = curr_mask
-                        continue
-
-                    is_dup, ssim_val, phash_dist = _is_true_duplicate(prev_feat, curr_feat, curr_mask, cfg)
-                    if is_dup and cand.detection_type not in {"before_erase", "post_erase"}:
-                        kept_candidates[-1].end_time = max(kept_candidates[-1].end_time, cand.end_time)
-                        duplicates_removed += 1
-                        continue
-
-                    cand.ssim_to_prev = ssim_val
-                    cand.phash_dist_to_prev = phash_dist
-                    kept_candidates.append(cand)
-                    prev_feat = curr_feat
-                    prev_mask = curr_mask
+                    _process_loaded(cand, curr_feat, curr_mask)
     else:
         for cand in grouped_candidates:
             curr_feat, curr_mask = _load_candidate_features(cand, cfg)
-            if prev_feat is None or prev_mask is None:
-                kept_candidates.append(cand)
-                prev_feat = curr_feat
-                prev_mask = curr_mask
-                continue
+            _process_loaded(cand, curr_feat, curr_mask)
 
-            is_dup, ssim_val, phash_dist = _is_true_duplicate(prev_feat, curr_feat, curr_mask, cfg)
-            if is_dup and cand.detection_type not in {"before_erase", "post_erase"}:
-                # Extend previous slide's display window to cover the duplicate period
-                kept_candidates[-1].end_time = max(kept_candidates[-1].end_time, cand.end_time)
-                duplicates_removed += 1
-                continue
-
-            cand.ssim_to_prev = ssim_val
-            cand.phash_dist_to_prev = phash_dist
-            kept_candidates.append(cand)
-            prev_feat = curr_feat
-            prev_mask = curr_mask
+    # Safety fallback: never return 0 slides when input candidates were non-empty
+    if not kept_candidates and skipped_blanks:
+        best_blank = max(skipped_blanks, key=lambda c: (round(c.detail_score, 6), -c.timestamp))
+        best_blank.start_time = min(c.start_time for c in skipped_blanks)
+        best_blank.end_time = max(c.end_time for c in skipped_blanks)
+        kept_candidates.append(best_blank)
+        duplicates_removed = max(0, duplicates_removed - 1)
     # Count distinct slide groups with >1 version retained (erasure/overwrite multi-versioning)
     versions_per_group: dict[int, set[int]] = {}
     for c in kept_candidates:

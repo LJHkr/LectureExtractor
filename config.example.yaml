@@ -8,6 +8,8 @@ audio:
   task: "transcribe"
   word_timestamps: true
   condition_on_previous_text: true
+  hallucination_silence_threshold: 1.5
+  collapse_repetitions: true
 
 video:
   sample_fps: 2.0
@@ -17,10 +19,12 @@ video:
   crop_region: null
   # Optional list of [x, y, w, h] regions to ignore (e.g. webcam PiP, player bar)
   exclude_regions: []
-  # Conservatively auto-mask continuously flickering corner webcam PiP
+  # Conservatively auto-mask continuously flickering corner webcam PiP or small ticking clock
   auto_suppress_pip: true
   pip_corner_max_fraction: 0.24
   pip_activity_ratio_threshold: 0.65
+  clock_corner_width_fraction: 0.16
+  clock_corner_height_fraction: 0.09
 
 detection:
   slide_change_ssim: 0.85
@@ -51,6 +55,11 @@ dedup:
   local_max_block_diff_ratio: 0.025
   local_min_component_area_px: 200
   same_slide_ssim: 0.86
+  filter_blank_frames: true
+  min_slide_detail_score: 0.0015
+  blank_max_detail_score: 0.006
+  blank_max_gray_std: 12.0
+  dedup_non_adjacent: true
 
 ocr:
   # Optional; never replaces original images

@@ -43,6 +43,7 @@ class _CpuStageResult:
     stage_timings: dict[str, float]
     resumed_from_cache: dict[str, bool]
     ocr_backend: str
+    cpu_wall_sec: float = 0.0
 
 
 def collect_video_files(input_path: Path, recursive: bool = False) -> list[Path]:
@@ -213,6 +214,7 @@ def _run_cpu_pipeline(
     dedup_cache_path = cache.cache_dir / "dedup.json"
     ocr_cache_path = cache.cache_dir / "ocr.json"
 
+    t_cpu_start = time.perf_counter()
     resumed_from_cache: dict[str, bool] = {}
     stage_timings: dict[str, float] = {}
 
@@ -353,6 +355,7 @@ def _run_cpu_pipeline(
         stage_timings=stage_timings,
         resumed_from_cache=resumed_from_cache,
         ocr_backend=ocr_engine.active_backend,
+        cpu_wall_sec=round(time.perf_counter() - t_cpu_start, 4),
     )
 
 
@@ -385,6 +388,7 @@ def _finalize_and_export(
     asr_resumed: bool,
     cpu_res: _CpuStageResult,
     t_total_start: float,
+    active_before_export: float | None = None,
 ) -> PipelineReport:
     cache = StageCache(output_dir=output_dir, source_video=video_path, resume=cfg.runtime.resume)
 
@@ -413,7 +417,11 @@ def _finalize_and_export(
         "deduplicate": cpu_res.resumed_from_cache.get("deduplicate", False),
         "ocr": cpu_res.resumed_from_cache.get("ocr", False),
     }
-    total_duration = time.perf_counter() - t_total_start
+    total_duration = (
+        (active_before_export + elapsed_export)
+        if active_before_export is not None
+        else (time.perf_counter() - t_total_start)
+    )
 
     report = PipelineReport(
         source_video=str(video_path),
@@ -463,8 +471,13 @@ def process_video(
     console = console or Console(quiet=not cfg.runtime.progress)
     on_retry_factory = _make_retry_callback(console)
 
-    # Ensure cache dir initialized before concurrent stage access
-    StageCache(output_dir=output_dir, source_video=video_path, resume=cfg.runtime.resume)
+    # Ensure cache dir initialized (reset once upfront if resume=False) before concurrent stage access
+    StageCache(
+        output_dir=output_dir,
+        source_video=video_path,
+        resume=cfg.runtime.resume,
+        reset=not cfg.runtime.resume,
+    )
     metadata = _probe_video_metadata(video_path)
 
     with Progress(
@@ -628,7 +641,12 @@ def process_batch(
 
     # Initialize StageCache dirs upfront so concurrent processes share valid initial state
     for v, d in zip(videos, out_dirs):
-        StageCache(output_dir=d, source_video=v, resume=cfg.runtime.resume)
+        StageCache(
+            output_dir=d,
+            source_video=v,
+            resume=cfg.runtime.resume,
+            reset=not cfg.runtime.resume,
+        )
 
     reports_by_idx: dict[int, PipelineReport] = {}
     asr_results: dict[int, tuple[TranscriptResult, float, bool, float, bool]] = {}
@@ -662,6 +680,9 @@ def process_batch(
             transcript, audio_t, audio_res, asr_t, asr_res = asr_results[idx]
             cpu_res = cpu_results[idx]
             try:
+                active_audio = 0.0 if audio_res else audio_t
+                active_asr = 0.0 if asr_res else asr_t
+                active_before_export = active_audio + max(active_asr, cpu_res.cpu_wall_sec)
                 rep = _finalize_and_export(
                     video_path=videos[idx],
                     output_dir=out_dirs[idx],
@@ -674,6 +695,7 @@ def process_batch(
                     asr_resumed=asr_res,
                     cpu_res=cpu_res,
                     t_total_start=start_times[idx],
+                    active_before_export=active_before_export,
                 )
                 reports_by_idx[idx] = rep
                 console.print(
