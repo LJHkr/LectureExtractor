@@ -1,0 +1,77 @@
+# LectureExtractor configuration file
+audio:
+  sample_rate: 16000
+  channels: 1
+  whisper_model: "mlx-community/whisper-large-v3-turbo"
+  # null = auto-detect and keep original language (never translated)
+  language: null
+  task: "transcribe"
+  word_timestamps: true
+  condition_on_previous_text: true
+
+video:
+  sample_fps: 2.0
+  # Analysis downscale width (saved keyframes always remain original resolution)
+  analysis_max_width: 1280
+  # Optional [x, y, w, h], normalized (0..1) or pixel coordinates
+  crop_region: null
+  # Optional list of [x, y, w, h] regions to ignore (e.g. webcam PiP, player bar)
+  exclude_regions: []
+  # Conservatively auto-mask continuously flickering corner webcam PiP
+  auto_suppress_pip: true
+  pip_corner_max_fraction: 0.24
+  pip_activity_ratio_threshold: 0.65
+
+detection:
+  slide_change_ssim: 0.85
+  slide_change_phash_dist: 10
+  slide_change_block_ratio: 0.25
+  pixel_diff_threshold: 22
+  detail_blur_ksize: 21
+  detail_threshold: 14
+  grid_rows: 12
+  grid_cols: 16
+  block_change_ratio_threshold: 0.03
+  min_note_area_px: 220
+  min_note_bbox_size: 24
+  note_add_min_blocks: 1
+  erase_min_removed_detail: 0.00075
+  erase_block_loss_ratio: 0.30
+  erase_min_blocks: 1
+  settle_frames: 2
+  max_unsettle_seconds: 10.0
+  min_scene_duration: 0.5
+
+dedup:
+  # "most_complete" retains fullest notes per slide unless erased/overwritten;
+  # "all_milestones" keeps every intermediate note addition as well
+  same_slide_keep_mode: "most_complete"
+  ssim_threshold: 0.985
+  phash_threshold: 4
+  local_max_block_diff_ratio: 0.025
+  local_min_component_area_px: 200
+  same_slide_ssim: 0.86
+
+ocr:
+  # Optional; never replaces original images
+  enabled: false
+  backend: "auto"  # auto | vision | tesseract | none
+  languages:
+    - "en-US"
+    - "zh-Hans"
+
+output:
+  image_format: "png"
+  pdf_page_margin_pt: 24.0
+  pdf_title_font_size: 13
+  pdf_body_font_size: 10
+  include_timestamps_in_lecture_pdf: true
+
+runtime:
+  resume: true
+  max_retries: 3
+  retry_delay_seconds: 2.0
+  progress: true
+  recursive: false
+  keep_cache: true
+  max_workers: 0
